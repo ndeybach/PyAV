@@ -1,13 +1,14 @@
 import libav as lib
 from av/container/core import Container, ContainerFlag, assertIdle, assertOpen, checkError, closeAllHeld, set_timeout, start_timeout
 from av/stream import Stream, wrap_stream
-from av/codec/context import CodecContext, wrap_codec_context
+from av/codec/context import CodecContext, assertNotOpen, enter, wrap_codec_context
 from av/codec/hwaccel import HWAccel
 from av/container/pyio import PyIOFile
 from av/container/streams import StreamContainer, add_stream
 from av/dictionary import Dictionary
 from av/packet import Packet
 from av/utils import avdict_to_dict
+from py/av/codec/codec import UnknownCodecError
 from py/av/stream import Discard
 export Container, Stream
 
@@ -60,12 +61,22 @@ proc close_input(selfArg: InputContainer): cint =
 
 type InputContainer* {.final.} = ref object of Container
 
+proc decoderContext(self: InputContainer, stream: ptr lib.AVStream, codec: ptr Const[lib.AVCodec]): CodecContext =
+  var ctx = lib.avcodec_alloc_context3(codec)
+  if ctx == nil:
+    raise MemoryError()
+  let ret = lib.avcodec_parameters_to_context(ctx, stream.codecpar)
+  if ret < 0:
+    lib.avcodec_free_context(addr ctx)
+    self.checkError(ret)
+  ctx.pkt_timebase = stream.time_base
+  wrap_codec_context(ctx, codec, self.hwaccel)
+
 proc openInput*(self: InputContainer) =
   ## The rest of av.open() for reading, once Container's part is done.
   var py_codec_context: OrNone[CodecContext]
   var stream: ptr lib.AVStream
   var codec: ptr Const[lib.AVCodec]
-  var codecContext: ptr lib.AVCodecContext
   var ret: cint
   # Hand `options` to every stream that is already known. Only allocate
   # c_options when they are: some formats (e.g. MPEG) do not expose their
@@ -93,16 +104,7 @@ proc openInput*(self: InputContainer) =
     stream = self.raw.streams[i]
     codec = findDecoder(stream.codecpar.codec_id, self.hwaccel)
     if codec != nil:
-      codecContext = lib.avcodec_alloc_context3(codec)
-      if codecContext == nil:
-        raise MemoryError()
-
-      ret = lib.avcodec_parameters_to_context(codecContext, stream.codecpar)
-      if ret < 0:
-        lib.avcodec_free_context(addr codecContext)
-        self.checkError(ret)
-      codecContext.pkt_timebase = stream.time_base
-      py_codec_context = wrap_codec_context(codecContext, codec, self.hwaccel)
+      py_codec_context = self.decoderContext(stream, codec)
       if py_codec_context.is_hwaccel:
         at_least_one_accelerated_context = true
     else:
@@ -113,6 +115,53 @@ proc openInput*(self: InputContainer) =
     raise RuntimeError("Hardware accelerated decode requested but no stream is compatible")
 
   self.itsMetadata = avdict_to_dict(self.raw.metadata)
+
+proc set_decoder(self: InputContainer, stream: Stream, codec_name: PyStr) {.def.} =
+  ## Select a decoder by name for one input stream before opening its codec.
+  ##
+  ## For example, to use libvpx instead of FFmpeg's default decoder for a
+  ## VP9 stream::
+  ##
+  ##     stream = container.streams.video[0]
+  ##     container.set_decoder(stream, "libvpx-vp9")
+  ##     for frame in container.decode(stream):
+  ##         ...
+  ##
+  ## The decoder must match the stream's codec ID. This replaces ``stream.cctx``
+  ## using the original stream parameters and packet time base. Set any codec
+  ## options on the new context. Probing and other streams are unaffected.
+  ## The new decoder opens on first use, so selecting it does not guarantee
+  ## that it can decode the input.
+  ## If hardware decoding is required, the selected video decoder must support
+  ## the requested device.
+  let codec = lib.avcodec_find_decoder_by_name(codec_name)
+  if codec == nil or codec_name != cast[PyStr](codec.name):
+    raise UnknownCodecError(codec_name)
+  self.assertOpen()
+  self.assertIdle()
+  if stream.container isnot self:
+    raise ValueError("Stream does not belong to this container")
+  if codec.id != stream.raw.codecpar.codec_id:
+    raise ValueError(&"Decoder {codec_name!r} does not match stream {stream.index}")
+
+  # Hardware setup can release the GIL. Prevent a concurrent close or
+  # opening the previous decoder while its replacement is being built.
+  let previous = stream.cctx
+  if previous != nil:
+    previous.enter()
+  self.blockingDepth += 1
+  try:
+    if previous != nil:
+      previous.assertNotOpen("decoder")
+    let ctx = self.decoderContext(stream.raw, codec)
+    if codec.`type` == lib.AVMEDIA_TYPE_VIDEO and self.hwaccel != nil and
+        not self.hwaccel.allow_software_fallback and not ctx.is_hwaccel:
+      raise RuntimeError(&"Decoder {codec_name!r} does not support the requested hardware acceleration")
+    stream.cctx = ctx
+  finally:
+    if previous != nil:
+      previous.busy -= 1
+    self.blockingDepth -= 1
 
 proc `=destroy`(self: InputContainer) =
   if close_input(self) < 0:
